@@ -10,7 +10,8 @@ sort, the MXFP8 rows), keyed by (hidden, experts, top_k): (8192, 256, 8) -> `rou
 
 - `expert_routing`: the routing; `expert_routing_blocker` (shape, dtypes and the row counts where it wins),
   `expert_routing_shapes`.
-- `prepare_expert_routing`: the routing with its gate shuffled and every row tier compiled (a handle), or the reason.
+- `prepare_expert_routing`: the routing with its gate shuffled and every row tier compiled (a handle), or the reason;
+  `sort=False` for callers whose experts sort the top-k themselves (no expert sort in the routing).
 
 Dispatch: `_ROUTES` and `ROWS` in `host.py`; a shape package is imported on the first call of its key.
 

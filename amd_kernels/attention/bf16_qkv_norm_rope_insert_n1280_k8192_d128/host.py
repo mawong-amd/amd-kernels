@@ -12,9 +12,7 @@ from .kernel import DUMMY_OFF, N, K, compile_qkv_norm_rope_insert, counter_words
 from .norm_rope_insert import compile_norm_rope_insert
 
 MAX_ROWS = 512
-# rows (upper bound) -> (mt, wn, wk, ng, s, depth, ring), graph-replay sweep (cold weights) at 7 / 14 / 28 / 56 / 72 /
-# 112 / 144 / 192 / 224 / 288 rows (each tier times with
-# benchmarks/attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128)
+# rows (upper bound) -> (mt, wn, wk, ng, s, depth, ring), the fastest tile per tier (sweep_tiles.py in benchmarks/)
 CONFIGS = [
     (8, (1, 2, 4, 1, 4, 4, 3)),
     (16, (1, 1, 4, 2, 4, 8, 6)),
@@ -25,7 +23,10 @@ CONFIGS = [
     (128, (3, 4, 2, 1, 4, 12, 2)),
     (160, (3, 4, 1, 1, 4, 8, 6)),
     (192, (4, 4, 2, 1, 4, 8, 3)),
-    (MAX_ROWS, (6, 4, 2, 1, 4, 4, 3)),
+    (256, (6, 4, 2, 1, 4, 4, 3)),
+    (384, (4, 4, 2, 1, 2, 4, 3)),
+    (448, (5, 4, 2, 1, 2, 4, 3)),
+    (MAX_ROWS, (6, 4, 2, 1, 2, 4, 3)),
 ]
 _WORKSPACE: dict = {}
 

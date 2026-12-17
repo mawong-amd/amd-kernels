@@ -11,7 +11,6 @@ from .config import CONFIGS, SHAPES, STOCK_FASTER
 from .kernel import compile_bf16_skinny, slab_floats
 
 MT_MAX = 12
-MAX_ROWS = 16 * MT_MAX
 _WORKSPACE: dict = {}
 
 
@@ -50,16 +49,17 @@ def unpack_weight(wp: torch.Tensor, out: torch.Tensor | None = None) -> torch.Te
 
 
 def m_tier(m: int) -> int:
-    """16-row fragments of the tile that serves ``m`` rows (above 192 rows: 12-fragment tiles, one grid row per tile)."""
-    return min(MT_MAX, (m + 15) // 16)
+    """16-row fragments of ``m`` rows: the tier ``config_for`` looks up."""
+    return (m + 15) // 16
 
 
 def config_for(n: int, k: int, mt: int) -> tuple:
-    """(mt, (wn, wk, ng, s, depth, ring)) of the tile: the tuned entry of the smallest tuned tier >= mt; a 7-entry
-    table value names its own (smaller) fragment count, the rest of the rows taking more M tiles."""
+    """(mt, (wn, wk, ng, s, depth, ring)) of the tile: the tuned entry of the smallest tuned tier >= mt, else of the
+    largest tier. A 7-entry table value names its own fragment count, the rest of the rows taking more M tiles; a
+    6-entry value tiles at most ``MT_MAX`` fragments (above 192 rows: one grid row per 12-fragment tile)."""
     table = CONFIGS[(n, k)]
-    cfg = table[min(t for t in table if t >= mt)]
-    return (cfg[0], cfg[1:]) if len(cfg) == 7 else (mt, cfg)
+    cfg = table[min((t for t in table if t >= mt), default=max(table))]
+    return (cfg[0], cfg[1:]) if len(cfg) == 7 else (min(mt, MT_MAX), cfg)
 
 
 def _geometry(n: int, k: int, mt: int, cfg: tuple, mtiles: int):
@@ -69,7 +69,7 @@ def _geometry(n: int, k: int, mt: int, cfg: tuple, mtiles: int):
 
 def _workspace(dev: torch.device, n: int, k: int, mt: int, cfg: tuple, mtiles: int):
     slab_floats, counters = _geometry(n, k, mt, cfg, mtiles)
-    key = (dev, n, k, mt, mtiles)
+    key = (dev, n, k, mt, cfg, mtiles)
     ws = _WORKSPACE.get(key)
     if ws is None:
         ws = (torch.empty(max(slab_floats, 1), dtype=torch.float32, device=dev),
@@ -134,15 +134,21 @@ def _inputs(mode, n_rows, x, wp, out=None, *, workspace=None):
     return (torch.zeros(n_rows, mode[1], dtype=torch.bfloat16, device=x.device), wp), {}
 
 
-# one row count per tile tier, and one above the largest tile (a second grid row of M tiles)
-WARMUP_ROWS = [16 * mt for mt in range(1, MT_MAX + 1)] + [MAX_ROWS + 1]
+def warmup_rows(n: int, k: int) -> list:
+    """Every 16-row multiple up to the largest tuned tier (each tier's tile and each M-tile count) and one row above it
+    (a second grid row of M tiles)."""
+    top = 16 * max(MT_MAX, max(CONFIGS[(n, k)]))
+    return list(range(16, top + 1, 16)) + [top + 1]
 
-bf16_linear = entry("gemm/bf16_skinny_common", mode=_mode, sizes=lambda mode: WARMUP_ROWS, inputs=_inputs)(_bf16_linear)
+
+bf16_linear = entry("gemm/bf16_skinny_common", mode=_mode, sizes=lambda mode: warmup_rows(*mode),
+                    inputs=_inputs)(_bf16_linear)
 
 
 def warmup_bf16_linear(wp: torch.Tensor) -> None:
     """Compile every tile variant of a weight shape and allocate its workspaces, before graph capture."""
-    x = torch.zeros(WARMUP_ROWS[-1], wp.shape[1], dtype=torch.bfloat16, device=wp.device)
-    for m in WARMUP_ROWS:
+    rows = warmup_rows(*wp.shape)
+    x = torch.zeros(rows[-1], wp.shape[1], dtype=torch.bfloat16, device=wp.device)
+    for m in rows:
         bf16_linear(x[:m], wp)
     torch.cuda.synchronize(wp.device)

@@ -19,8 +19,9 @@ every published word).
 
 Sort: workgroup ``SORT_WG`` loads the published routes until all carry the parity, counts them per (wave, 64-route
 chunk, expert) by the 5 key-bit ballots of ``sort.py``, scans, and writes every route's row (route order, experts
-padded to ``block_m``), the padding rows, the block experts and the valid row count. Tile-3 workgroups quantize their
-rows' K slice from the LDS tile after their partials are stored.
+padded to ``block_m``), the padding rows, the block experts and the valid row count. Without the sort (``sort=False``,
+for callers that sort the top-8 themselves) the routes are not published and the launch ends with the top-8 and the
+quant. Tile-3 workgroups quantize their rows' K slice from the LDS tile after their partials are stored.
 """
 import functools
 
@@ -42,7 +43,7 @@ from .sort import _ballot, _below, _popc, _wave_incl_scan
 
 NB = H // 64
 MAX_GRID = 256
-MAX_M = 288
+MAX_M = 448
 SC1 = 0x10  # agent-scope (cross-XCD) stores and loads of the hand-off
 FLAG_WORDS = MAX_GRID  # one epoch word per workgroup
 KEY_BITS = (NE - 1).bit_length()
@@ -107,9 +108,10 @@ def _same_mask(k, r, routes):
 
 @functools.cache
 @launcher
-def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | None = None):
-    """The whole decode routing of ``16 (mt - 1) < M <= 16 mt`` rows; ``skel`` (floors, outputs meaningless) 1: no sort or
-    quant, 3: no consumers either, 8: no quant, 16: no sort."""
+def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | None = None, sort: bool = True):
+    """The whole decode routing of ``16 (mt - 1) < M <= 16 mt`` rows (``sort``: with the local experts' sort in
+    ``block_m``-row blocks); ``skel`` (floors, outputs meaningless) 1: no sort or quant, 3: no consumers either, 8: no
+    quant, 16: no sort."""
     KS, MS, MTP, NBK = config(mt, split)
     SR = slab_rows(mt, split)
     G = grid(mt, split)
@@ -130,7 +132,8 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | No
         bend: fx.Array[fx.Int32, NE + 1, 16]
         misc: fx.Array[fx.Int32, 4, 16]
 
-    name = (f"moe_route_decode_e{E}_h{H}_top{TOPK}_mt{mt}_bm{block_m}_ks{KS}_ms{MS}" + (f"_skel{skel}" if skel else ""))
+    name = (f"moe_route_decode_e{E}_h{H}_top{TOPK}_mt{mt}" + (f"_bm{block_m}" if sort else "_nosort")
+            + f"_ks{KS}_ms{MS}" + (f"_skel{skel}" if skel else ""))
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def kernel(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_part: fx.Int64, arg_flags: fx.Int64,
@@ -301,12 +304,12 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | No
                 keep = live & (lane < TOPK)
                 buffer_ops.buffer_store(ow, twr, tokc * TOPK + lane, mask=keep)
                 buffer_ops.buffer_store(oi, tir, tokc * TOPK + lane, mask=keep)
-                if const_expr(not skel & 1):
+                if const_expr(sort and not skel & 1):
                     # the route published for the sort workgroup, the call's parity in the id word's bit 31
                     buffer_ops.buffer_store(Vec.from_elements([oi | ((tag & 1) << 31), ow.bitcast(fx.Int32)], fx.Int32),
                                             pub, (tokc * TOPK + lane) * 8, offset_is_bytes=True, mask=lane < TOPK,
                                             cache_modifier=SC1)
-        if const_expr(not skel & 17):
+        if const_expr(sort and not skel & 17):
             if bid == SORT_WG:
                 # every route of the call (polled until each carries the parity), in route order, padded to block_m
                 routes = i32_m * TOPK

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The entry warms every row tier on its first call; any other row count compiles nothing."""
+"""The entry warms every row tier of a mode (with or without the expert sort) on its first call in that mode; any
+other row count compiles nothing."""
 import json
 import os
 import subprocess
@@ -26,12 +27,14 @@ def scenario():
     w = shuffle_weight(torch.zeros(256, 8192, dtype=torch.bfloat16, device="cuda"))
     bias = torch.zeros(256, device="cuda")
     bad = []
-    for m in (7, 1, 14, 28, 56, 72, 112, 144, 224, 250, 257, 260, 288, 289, 700, 1024, 1025, 4096, 16384):
-        before = len(late)
-        router_sigmoid_bias_top8_e256_h8192(torch.randn(m, 8192, dtype=torch.bfloat16, device="cuda"), w, bias, 2.828,
-                                            expert_offset=64)
-        if len(late) > before:
-            bad.append(m)
+    for sort in (True, False):
+        for m in (7, 1, 14, 28, 56, 72, 112, 144, 224, 250, 257, 260, 288, 289, 336, 448, 449, 700, 1024, 1025, 4096,
+                  16384):
+            before = len(late)
+            router_sigmoid_bias_top8_e256_h8192(torch.randn(m, 8192, dtype=torch.bfloat16, device="cuda"), w, bias,
+                                                2.828, expert_offset=64, sort=sort)
+            if len(late) > before:
+                bad.append((m, sort))
     torch.cuda.synchronize()
     return {"late": bad, "reported": warm_up.late_compiles(), "warmed": len(warm_up.warmed())}
 
@@ -43,7 +46,7 @@ def test_first_call_warm_up_compiles_every_variant(tmp_path):
                           env={**os.environ, "FLYDSL_RUNTIME_CACHE_DIR": str(tmp_path / "flydsl")})
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["late"] == [] and result["reported"] == 0 and result["warmed"] == 1, result
+    assert result["late"] == [] and result["reported"] == 0 and result["warmed"] == 2, result
 
 
 if __name__ == "__main__":

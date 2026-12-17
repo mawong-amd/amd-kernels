@@ -47,7 +47,8 @@ def timing(fn, per, iters=10, rounds=7):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--rows", type=int, nargs="*", default=[7, 14, 28, 56, 72, 112, 144, 224, 288])
+    p.add_argument("--rows", type=int, nargs="*",
+                   default=[7, 14, 28, 56, 72, 112, 144, 192, 224, 288, 336, 384, 448, 512])
     p.add_argument("--global", dest="glob", action="store_true")
     a = p.parse_args()
     sliding = not a.glob

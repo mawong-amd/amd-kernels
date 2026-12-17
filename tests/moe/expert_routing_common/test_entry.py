@@ -36,5 +36,7 @@ def test_call_and_prepare(monkeypatch):
     assert calls[-1][1] == {"expert_offset": 32}
     h = moe.prepare_expert_routing(w, b, 8, 2.828, expert_offset=64)
     assert h.weight == "shuffled" and moe.prepare_expert_routing(w, b, 8, in_place=True).weight == "in place"
-    assert h(meta(7, 8192)) == "routing" and calls[-1][1] == {"expert_offset": 64, "out": None}
+    assert h(meta(7, 8192)) == "routing" and calls[-1][1] == {"expert_offset": 64, "out": None, "sort": True}
+    h = moe.prepare_expert_routing(w, b, 8, 2.828, expert_offset=64, sort=False)
+    assert h(meta(7, 8192)) == "routing" and calls[-1][1] == {"expert_offset": 64, "out": None, "sort": False}
     assert "no kernel" in moe.prepare_expert_routing(meta(384, 5120), meta(384, dtype=torch.float32), 6)

@@ -88,5 +88,6 @@ def run(mode, ms):
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "decode"
-    default = [7, 14, 28, 56, 72, 112, 144, 224, 288] if mode == "decode" else [1024, 2048, 4096, 8192, 16384, 32768]
+    default = ([7, 14, 28, 56, 72, 112, 144, 224, 288, 336, 448] if mode == "decode"
+               else [1024, 2048, 4096, 8192, 16384, 32768])
     run(mode, [int(v) for v in sys.argv[2:]] or default)

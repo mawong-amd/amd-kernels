@@ -7,7 +7,7 @@ import torch
 from amd_kernels.gemm.bf16_skinny_common import SHAPES, bf16_linear, pack_weight, unpack_weight
 from amd_kernels.gemm.bf16_skinny_common.reference import bf16_linear_reference
 
-MS = [1, 5, 12, 15, 16, 17, 24, 40, 48, 50, 64, 65, 80, 96, 112, 128, 160, 176, 192, 193, 300]
+MS = [1, 5, 12, 15, 16, 17, 24, 40, 48, 50, 64, 65, 80, 96, 112, 128, 160, 176, 192, 193, 300, 336, 448, 769]
 
 
 def check_numeric(y, ref):
