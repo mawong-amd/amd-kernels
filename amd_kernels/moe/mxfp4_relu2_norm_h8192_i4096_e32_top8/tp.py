@@ -22,7 +22,8 @@ from .kernel import (H, I, LOC_ERR, LOC_PEER, LOC_WORDS, TOPK, TP_BM, TP_CTL, TP
 
 MIN_TOKENS = 1
 MAX_TOKENS = TP_MAX_TOKENS
-PEER_ERROR = 1 << 16  # ``errors``: a peer of the group raised its sticky error
+PEER_ERROR = 1 << 16  # ``errors``: a rank of the group raised its sticky error in an earlier call
+POLL_RING = 4  # ``poll_errors``: copies in flight (``lag`` < POLL_RING)
 
 
 def _eps_bits(eps: float) -> int:
@@ -32,6 +33,8 @@ def _eps_bits(eps: float) -> int:
 class TensorParallelExperts:
     """One rank's pool (intermediate rows, square-sum partials, landing rows) and control words, mapped on every rank
     of ``group``; scratch for one call at a time per device."""
+
+    PEER_ERROR = PEER_ERROR
 
     def __init__(self, rank: int, world: int, group, device: torch.device):
         assert world in (4, 8)
@@ -55,11 +58,11 @@ class TensorParallelExperts:
         self._dummy = torch.zeros(8, dtype=torch.bfloat16, device=device)
         # this rank's call epoch, sticky error and last-arriver counts (``kernel.LOC_*``)
         self.loc = torch.zeros(LOC_WORDS, dtype=torch.int32, device=device)
-        # ``poll_errors``: the last landed asynchronous copy of the words LOC_ERR .. LOC_PEER
-        self._err_host = torch.zeros(LOC_PEER - LOC_ERR + 1, dtype=torch.int32).pin_memory()
-        self._err_event = torch.cuda.Event()
-        self._err_pending = False
-        self._err_seen = 0
+        # ``poll_errors``: a ring of asynchronous copies of the words LOC_ERR .. LOC_PEER
+        self._err_host = torch.zeros((POLL_RING, LOC_PEER - LOC_ERR + 1), dtype=torch.int32).pin_memory()
+        self._err_events = [torch.cuda.Event() for _ in range(POLL_RING)]
+        self._polls = 0
+        self.poll_stalls = 0  # ``poll_errors`` calls with a ``lag`` that waited for their copy
         self._compile_only = False
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
@@ -72,35 +75,35 @@ class TensorParallelExperts:
         self.loc[LOC_ERR] = 0
         self.loc[LOC_PEER] = 0
         ops.memset(self._ctl + TP_ERRW, 0, 4 * self.world, self.device)
-        self._err_pending, self._err_seen = False, 0
+        self._polls = 0
         dist.barrier(group=self.group)
 
-    def poll_errors(self, wait: bool = False) -> int:
-        """``errors`` without a host sync, for polling every step: the value from the last asynchronous copy that
-        has landed (0 until one has), then the next copy starts on the current stream; ``wait``: wait for that copy
-        and return the state as of the call. Does nothing while a graph is captured (graph replays never reach the
-        host, so a caller polls between them)."""
+    def poll_errors(self, lag: int = 0) -> int:
+        """``errors`` for polling every step: starts an asynchronous copy of the words on the current stream and
+        returns what the copy started ``lag`` calls earlier read (0 before there was one), waiting for it if it has not
+        landed (``poll_stalls`` counts those waits): ``lag`` 0 is the state as of now (a host sync); a ``lag`` the host
+        never runs that far ahead of the GPU costs no wait. Called at the same points of every rank's stream with the
+        same ``lag``s, every rank reads the same call's state: ``PEER_ERROR`` is set on every rank at the same call.
+        Does nothing while a graph is captured (graph replays never reach the host, so a caller polls between them)."""
+        assert 0 <= lag < POLL_RING
         if torch.cuda.is_current_stream_capturing():
-            return self._err_seen
-        if self._err_pending and self._err_event.query():
-            self._land()
-        if not self._err_pending:
-            self._err_host.copy_(self.loc[LOC_ERR:LOC_PEER + 1], non_blocking=True)
-            self._err_event.record()
-            self._err_pending = True
-        if wait:  # the state as of now: wait for the copy just started (or pending)
-            self._err_event.synchronize()
-            self._land()
-        return self._err_seen
-
-    def _land(self) -> None:
-        self._err_pending = False
-        self._err_seen = self._fold(int(self._err_host[0]), int(self._err_host[-1]))
+            return 0
+        n, self._polls = self._polls, self._polls + 1
+        self._err_host[n % POLL_RING].copy_(self.loc[LOC_ERR:LOC_PEER + 1], non_blocking=True)
+        self._err_events[n % POLL_RING].record()
+        if n < lag:
+            return 0
+        done = self._err_events[(n - lag) % POLL_RING]
+        if lag and not done.query():
+            self.poll_stalls += 1
+        done.synchronize()
+        words = self._err_host[(n - lag) % POLL_RING]
+        return self._fold(int(words[0]), int(words[-1]))
 
     def errors(self) -> int:
         """Non-zero once any rank of the group set its sticky error since the last ``clear_errors`` (a wait past its
-        deadline, or routing hashes that differed between ranks): this rank's count, plus ``PEER_ERROR`` when a peer
-        raised its own (seen at the end of this rank's next call). 0 when healthy. Host sync."""
+        deadline, or routing hashes that differed between ranks): this rank's count, plus ``PEER_ERROR`` from the call
+        after the one at whose end a rank (this one included) raised its own. 0 when healthy. Host sync."""
         return self._fold(int(self.loc[LOC_ERR].item()), int(self.loc[LOC_PEER].item()))
 
     @staticmethod

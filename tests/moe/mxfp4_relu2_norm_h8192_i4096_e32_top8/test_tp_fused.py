@@ -6,15 +6,21 @@ and are bit for bit the same on every rank; two runs, consecutive calls over two
 graph replay with new inputs are bitwise identical to the eager run; thousands of consecutive calls over alternating
 inputs and weights, with one rank delayed now and then and no collective between calls, each equal their first run;
 a rank-divergent routing (different blocks, or the same blocks with routes in other slots) returns and sets the error,
-which every rank reports after its next call (also without a host sync, ``poll_errors``), and the call after clearing
-it passes. The family entry builds and warms up the object without an error and refuses what it has no kernel for.
-Skipped with fewer GPUs than the world."""
+which every rank reports after its next call (also through ``poll_errors``), and the call after clearing it passes; an
+error set on one rank between calls is recorded as the group's on every rank at the same call, and ``poll_errors``
+reads it at the same poll on every rank, with no call waiting; while one rank skips a call, every other rank's call
+returns within one deadline and its next call at once, and after the skipped rank catches up and the host clears the
+error a clean call passes. The family entry builds and warms up the object without an error and refuses what it has no
+kernel for. Skipped with fewer GPUs than the world."""
+
+import time
 
 import pytest
 import torch
 import torch.distributed as dist
 from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import reference as ref
-from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import TensorParallelExperts
+from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.kernel import LOC_ERR
+from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.tp import PEER_ERROR, TensorParallelExperts
 from tests.multi_gpu import run_on_gpus
 
 from .test_tp_gemm1 import _shuffled
@@ -181,7 +187,7 @@ def worker(rank, errors, cases, graph_rows, calls):
         group = tp.errors()
         if group == 0:
             errors.append(f"rank {rank}: divergent routing ({kind}) not reported here after the next call")
-        polled = tp.poll_errors(wait=True)
+        polled = tp.poll_errors()
         if polled != group:
             errors.append(f"rank {rank}: poll_errors read {polled}, errors() {group}")
         tp.clear_errors()
@@ -193,6 +199,44 @@ def worker(rank, errors, cases, graph_rows, calls):
         cos, row = _cos(out, _want(codes, scales, fulls[0], tw, ids, ns, None, None))
         if not (cos >= 0.99999 and row >= 0.9999) or tp.errors():
             errors.append(f"rank {rank}: after ({kind}) cosine {cos:.7f}, worst row {row:.6f}, errors {tp.errors()}")
+    # an error set on the last rank between calls: no rank records the group's error at the call that raises it, every
+    # rank at the next one; poll_errors one poll back reads it a poll later on every rank; no call waits on a peer
+    ids, tw = _routes(21, 8, dev)
+    if rank == world - 1:
+        tp.loc[LOC_ERR] = 1
+    group, polled, slowest = [], [], 0.0
+    for _ in range(3):
+        t0 = time.monotonic()
+        tp(codes, scales, *slices[0], tw, ids, ns, EPS)
+        torch.cuda.synchronize()
+        slowest = max(slowest, time.monotonic() - t0)
+        group.append(bool(tp.errors() & PEER_ERROR))
+        polled.append(bool(tp.poll_errors(lag=1) & PEER_ERROR))
+    if group != [False, True, True] or polled != [False, False, True] or slowest > 0.5:
+        errors.append(f"rank {rank}: error set between calls: group {group}, polled {polled}, slowest {slowest:.3f} s")
+    tp.clear_errors()
+    # the last rank skips two calls: every other rank's first call returns within one deadline (+1 s) with the error
+    # set, its second at once; the last rank then runs both (the peers' words are ahead). Every rank records the
+    # group's error at its second call, the timed-out ranks and the late one alike. The host clears the error and a
+    # clean call passes on every rank
+    took, group = [], []
+    for late in (False, True):
+        if late == (rank == world - 1):
+            for _ in range(2):
+                t0 = time.monotonic()
+                tp(codes, scales, *slices[0], tw, ids, ns, EPS)
+                torch.cuda.synchronize()
+                took.append(time.monotonic() - t0)
+                group.append(bool(tp.errors() & PEER_ERROR))
+        dist.barrier()
+    if group != [False, True] or (rank != world - 1 and (not tp.errors() or took[0] > 3.0 or took[1] > 0.1)):
+        errors.append(f"rank {rank}: a peer skipped calls: group {group}, errors {tp.errors()}, calls took {took}")
+    tp.clear_errors()
+    out = tp(codes, scales, *slices[0], tw, ids, ns, EPS)
+    torch.cuda.synchronize()
+    cos, row = _cos(out, _want(codes, scales, fulls[0], tw, ids, ns, None, None))
+    if not (cos >= 0.99999 and row >= 0.9999) or tp.errors():
+        errors.append(f"rank {rank}: after the skipped calls cosine {cos:.7f}, worst row {row:.6f}, errors {tp.errors()}")
 
 
 # (rows, expert pool, shared term, weight set): pool 8 puts every route of a token on experts 0-7 (multi-block
@@ -218,7 +262,7 @@ def worker_entry(rank, errors):
     g = torch.Generator(device=dev).manual_seed(4242)
     tp.warm_up(*_rank_slices(full, rank, world), torch.rand((E, H), device=dev, generator=g) + 0.1,
                shared_scale=torch.rand(H, device=dev, generator=g) + 0.5)
-    if tp.errors() or tp.poll_errors(wait=True):
+    if tp.errors() or tp.poll_errors():
         errors.append(f"rank {rank}: errors after warm_up {tp.errors()}")
     for bad in (dict(world=2), dict(rows=65), dict(rows=0)):
         w = bad.get("world", world)

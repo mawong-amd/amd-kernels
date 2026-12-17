@@ -76,18 +76,19 @@ TP_BLOCKS = TP_ROWS // TP_BM
 TP_READY = 0  # [block][source]: the source's GEMM1 tiles of the block stored their columns
 TP_DONE = TP_READY + TP_BLOCKS * 32  # [source]: every GEMM2 block of the source stored its square sums
 TP_HASH = TP_DONE + 64  # [source]: the source's routing hash of the call (sort launch)
-TP_ERRW = TP_HASH + 64  # [source]: 1 once the source's sticky error is set (raised at the end of its call)
+TP_ERRW = TP_HASH + 64  # [source]: the epoch + 1 of the call at whose end the source raised its sticky error
 TP_LANDW = TP_ERRW + 64  # [token][source part]: the source's columns of the token landed
 TP_CTL = (TP_LANDW + TP_MAX_TOKENS * 32 + 4095) // 4096 * 4096
 # This rank's own state (``LOC``, i32 device words): the call epoch (bumped by the call's last combine workgroup), the
 # sticky error (a wait passed its deadline or the ranks' routing hashes differ: later waits are skipped), whether a
-# peer raised its error (``TP_ERRW``, read at the end of a call), and local last-arriver counts that always complete
-# within a call (their arrivals never wait)
+# rank of the group raised its error (``TP_ERRW``) in an earlier call (read at the end of a call: every rank sets it at
+# the same call), and local last-arriver counts that always complete within a call (their arrivals never wait)
 LOC_EP, LOC_ERR, LOC_RET, LOC_BRET, LOC_PEER = 0, 16, 32, 48, 64
 LOC_G1C = 80  # [block] GEMM1 tiles done, 16 words apart
 LOC_G2C = LOC_G1C + 16 * TP_BLOCKS  # [block] GEMM2 tiles done
 LOC_WORDS = LOC_G2C + 16 * TP_BLOCKS
 TP_DEADLINE = 200_000_000  # s_memrealtime ticks (100 MHz): 2 s
+TP_ERRCHECK = 20_000  # a wait this long (200 us) also stops on a raised error
 SYS = 0x11  # sc0 | sc1: system-scope write-through stores, system-coherent loads
 
 
@@ -320,22 +321,37 @@ def _rtc():
     return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
 
 
+def _raised(err, errw, peers):
+    """This rank's sticky error word ``err`` OR the ``peers`` raised words at ``errw`` (``TP_ERRW``)."""
+    r = _load_sys(err)
+    for j in range_constexpr(peers):
+        r = r | _load_sys(errw + fx.Int64(4 * j))
+    return r
+
+
 @flyc.jit
-def _await_words(addr, n, target, err, bail):
+def _await_words(addr, n, target, err, bail, errw, peers):
     """Thread 0 waits until each of the ``n`` i32 words at ``addr`` (4 bytes apart, other ranks' epoch words) reached
-    ``target`` (wrap-safe), at most ``TP_DEADLINE`` in all; past it, or with the sticky error set (``bail``), it goes on
-    and sets the error word ``err`` (the call's rows are then wrong; the host reads the word). The workgroup waits at
-    a barrier."""
+    ``target`` (wrap-safe), at most ``TP_DEADLINE`` in all; a wait past ``TP_ERRCHECK`` also stops once an error is
+    raised (``_raised``: another workgroup's wait timed out, or a rank raised its error). A wait that stops short sets
+    the error word ``err`` (the call's rows are then wrong; the host reads the word); with the error set before the
+    launch (``bail``) nothing waits. The workgroup waits at a barrier."""
     if fx.thread_idx.x == 0:
         if bail == 0:
             t0 = _rtc()
+            short = fx.Int32(0)
             for j in range_constexpr(n):
                 got = _load_sys(addr + fx.Int64(4 * j))
-                while got - target < 0:
+                stop = fx.Int32(0)
+                while (got - target < 0) & (stop == 0):
                     fx.rocdl.s_sleep(1)
-                    late = (_rtc() - t0) > fx.Int64(TP_DEADLINE)
-                    got = late.select(target, _load_sys(addr + fx.Int64(4 * j)))
-            if (_rtc() - t0) > fx.Int64(TP_DEADLINE):
+                    dt = _rtc() - t0
+                    stop = (dt > fx.Int64(TP_DEADLINE)).select(fx.Int32(1), fx.Int32(0))
+                    if dt > fx.Int64(TP_ERRCHECK):  # no extra loads in a short wait
+                        stop = stop | (_raised(err, errw, peers) != 0).select(fx.Int32(1), fx.Int32(0))
+                    got = _load_sys(addr + fx.Int64(4 * j))
+                short = short | stop
+            if short != 0:
                 _atomic_agent(llvm.AtomicBinOp.add, err, 1)
     fx.gpu.barrier()
 
@@ -861,7 +877,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 got = _poll(counter)
             wring = [load_w(k) for k in range_constexpr(pf)]
             if const_expr(peers):
-                _await_words(words, peers, ep + 1, loc + fx.Int64(4 * LOC_ERR), bail)
+                _await_words(words, peers, ep + 1, loc + fx.Int64(4 * LOC_ERR), bail, _sel(ctls, me) + TP_ERRW, peers)
             elif const_expr(signal):
                 _await(counter, signal, got)
             if const_expr(nbuf):
@@ -1520,8 +1536,8 @@ def _combine_tp_tile(*, peers, tn2, shared):
             ps, pj = tx // 32, tx % 32
             e_q = fx.Int32(TID[token * TOPK + ps])
             ok_q = (e_q >= 0) & (e_q < TP_E) & (ps < TOPK)
-            _await_words(ctl + TP_DONE, peers, ep + 1, err, bail)
-            if tx == 0:
+            _await_words(ctl + TP_DONE, peers, ep + 1, err, bail, ctl + TP_ERRW, peers)
+            if (tx == 0) & (bail == 0):
                 # every rank sorted the same routes: its hash (sort launch, ordered before its TP_DONE word)
                 h_me = _load_sys(ctl + TP_HASH + fx.Int64(me) * 4)
                 for j in range_constexpr(peers):
@@ -1594,7 +1610,7 @@ def _combine_tp_tile(*, peers, tn2, shared):
             fx.gpu.barrier()
             _signal_words(ctls, wid, fx.Int64(TP_LANDW) + fx.Int64(token) * 32 + fx.Int64(me * cs + part) * 4,
                           ep + 1)
-            _await_words(ctl + TP_LANDW + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail)
+            _await_words(ctl + TP_LANDW + fx.Int64(token) * 32, peers * cs, ep + 1, err, bail, ctl + TP_ERRW, peers)
             own = buffer_ops.create_buffer_resource_from_addr(_raw(pool + TP_LAND), num_records_bytes=m * H * 2)
             outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
             c0 = (wid % cs) * (H // cs) + tx * rcols
@@ -1603,15 +1619,19 @@ def _combine_tp_tile(*, peers, tn2, shared):
                 buffer_ops.buffer_store(row, outr, (token * H + c0 + j * 8) // 2)
             fx.gpu.barrier()
             # the call's last combine workgroup bumps the epoch (every workgroup of the call read it before), raises
-            # this rank's sticky error in every rank's control words and records whether a peer raised one
+            # this rank's sticky error in every rank's control words, tagged with this call, once, and records an
+            # error raised by an earlier call. A raise at the end of call c reaches every rank before the end of call
+            # c + 1 (whose words each rank waits for come after it), so every rank records it at call c + 1.
             if _last_arriver(loc + fx.Int64(4 * LOC_RET), m * cs) == 1:
                 _atomic_agent(llvm.AtomicBinOp.xchg, loc + fx.Int64(4 * LOC_EP), ep + 1)
-                if _load_sys(err) != 0:
+                if (_load_sys(err) != 0) & (_load_sys(ctl + (TP_ERRW + fx.Int64(me) * 4)) == 0):
                     for j in range_constexpr(peers):
-                        _store_sys(ctls[j] + (TP_ERRW + fx.Int64(me) * 4), 1)
+                        _store_sys(ctls[j] + (TP_ERRW + fx.Int64(me) * 4), ep + 1)
+                    fx.rocdl.s_waitcnt(vmcnt=0)  # the raise lands before the next call's words
                 raised = fx.Int32(0)
                 for j in range_constexpr(peers):
-                    raised = raised | _load_sys(ctl + (TP_ERRW + 4 * j))
+                    w = _load_sys(ctl + (TP_ERRW + 4 * j))
+                    raised = raised | ((w != 0) & (ep + 1 - w > 0)).select(fx.Int32(1), fx.Int32(0))
                 if raised != 0:
                     _atomic_agent(llvm.AtomicBinOp.xchg, loc + fx.Int64(4 * LOC_PEER), 1)
 
@@ -1628,7 +1648,8 @@ def compile_tp_fused(*, peers, bm=TP_BM, kw=4, pf1=3, ni=2, tn2=128, pf2=4, hot=
     GEMM1 / GEMM2 tiles, which never wait for another rank, so the launch cannot deadlock while every rank runs it.
     Readiness is one word per (item, source rank) holding the call's epoch + 1 (``LOC`` keeps the epoch), so no word
     is reset and an aborted call leaves nothing behind; a wait past ``TP_DEADLINE``, or routing hashes that differ
-    between ranks, set the sticky error in ``LOC`` (later waits are skipped; the host reads it)."""
+    between ranks, set the sticky error in ``LOC`` (the other waits stop, later calls skip them; the host reads it),
+    which the call's end raises to every rank (``LOC_PEER`` on every rank at the next call)."""
     icols, ocols = I // peers, H // peers
     g1, tn1, lds1 = _gemm1_tile(kw=kw, pf=pf1, bm=bm, ni=ni, nbuf=0, signal=True, ne=TP_E, icols=icols,
                                 peers=peers)

@@ -196,8 +196,9 @@ def relu2_norm_tensor_parallel(rank: int, world: int, group, device, *, hidden: 
     """One rank's tensor-parallel fused MoE (IPC pool, control words, scratch): a collective, created on every rank
     before graph capture, one per process for every layer. ``tp(x_codes, x_scales, w1, w1_scale, w2, w2_scale,
     topk_weights, topk_ids, norm_scale, eps, shared=None, shared_scale=None, out=None)`` runs a layer;
-    ``tp.warm_up(...)`` compiles every variant and checks the group (a collective); ``tp.poll_errors()`` reads the
-    group's sticky error without a host sync."""
+    ``tp.warm_up(...)`` compiles every variant and checks the group (a collective); ``tp.poll_errors(lag)`` reads the
+    group's sticky error (``tp.PEER_ERROR``: the same step on every rank) as of ``lag`` polls earlier, without a host
+    sync once the host runs that far ahead."""
     key = (world, hidden, inter, top_k)
     return _TP_FUSED.module(key, "tp").TensorParallelExperts(rank, world, group, device)
 
