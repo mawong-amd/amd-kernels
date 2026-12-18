@@ -11,8 +11,9 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import prefill
-from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine,
-                     compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
+from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, RING_BLOCK, SSQ_COLS, TOPK, W2R_SLICE,
+                     W2R_SWAP_BIT, compile_combine, compile_experts, compile_gemm1, compile_gemm2, compile_sort,
+                     max_blocks)
 
 MAX_TOKENS = 1024
 # Larger batches use the prefill reduction tree (benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py).
@@ -27,7 +28,9 @@ PREFILL_CONFIG = (64, 3, 4, 3, 512, 3, 3, 8, True, 1)
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
 # measured under one TP8 + EP8 rank's uniform routing: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
 DISPATCH = (
-    (256, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 1)),
+    (161, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 1)),
+    # 162-256 tokens: 64-column GEMM1 tiles halve the activation re-reads of experts with several 16-row blocks
+    (256, (16, 4, 3, 4, 0, 128, 4, 0, 1, 4, 1)),
     (512, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 2)),
     (768, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 3)),
     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
@@ -36,13 +39,19 @@ SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
 WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH} | {2 * MAX_TOKENS}))
 
 
-def config_for(n_tokens: int):
-    return next(cfg for bound, cfg in DISPATCH if n_tokens <= bound)
+# w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
+# the slice rows) with the weights through a W2R_STAGES-stage LDS ring and the row skip; above, DISPATCH's tiles
+DISPATCH_W2R = ((256, (16, 4, 3, 2, 0, 256, 4, 0, 1, 4, 1)),) + DISPATCH[1:]
+W2R_STAGES = 4  # faster than 3 at 7-112 tokens: benchmark_experts.py --w2-rows --dead 0.75 --stages 3,4
 
 
-def _use_sorted_decode(n, ne, device):
-    # The first tier splits GEMM1 over four K waves, changing the rounding before ReLU².
-    if ne != E or not DISPATCH[0][0] < n <= PREFILL_ABOVE:
+def config_for(n_tokens: int, w2_rows: bool = False):
+    return next(cfg for bound, cfg in (DISPATCH_W2R if w2_rows else DISPATCH) if n_tokens <= bound)
+
+
+def _use_sorted_decode(n, ne, device, ring=False):
+    # A tier that splits GEMM1 over K waves rounds differently before ReLU²: it keeps the fused launch.
+    if (ne != E and not ring) or n > PREFILL_ABOVE or config_for(n)[1] != 1:
         return False
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx950"
@@ -50,6 +59,67 @@ def _use_sorted_decode(n, ne, device):
 
 def _eps_bits(eps: float) -> int:
     return struct.unpack("<i", struct.pack("<f", eps))[0]
+
+
+# The row layout of w2's FP4 values (the e8m0 scales keep AITER's shuffled layout): per expert, per slice of W2R_SLICE
+# output columns, one W2R_SLICE / 2-byte row per intermediate index i (byte j: output columns 2 j, low nibble, and
+# 2 j + 1, high nibble, of the slice), so a GEMM2 tile reads only the rows its K steps need. On rows with bit
+# W2R_SWAP_BIT of i set, the two 8-byte halves of every 16-byte chunk are swapped: a 32-lane ds_read_b64_tr_b4 phase
+# covers rows r and r + 32, which then read opposite halves (all 64 banks). Same bytes as the shuffled layout.
+_W2_BYTES = H * (I // 2)  # one expert's w2 codes (every layout)
+
+
+def _w2v_unshuffle(w):
+    """One expert's w2 codes in AITER's ``shuffle_weight_a16w4(.., 16, False)`` layout (flat u8) -> ``[H, I/2]``."""
+    kt = I // 128
+    return w.view(H // 16, kt, 4, 16, 16).permute(0, 3, 1, 2, 4).reshape(H, I // 2)
+
+
+def _w2v_shuffle(w):
+    """Inverse of ``_w2v_unshuffle``: flat u8 in AITER's layout."""
+    kt = I // 128
+    return w.reshape(H // 16, 16, kt, 4, 16).permute(0, 2, 3, 1, 4).reshape(-1)
+
+
+def _w2v_half_swap(v):
+    """``[slices, I, W2R_SLICE / 2]`` u8 -> the same with the 8-byte halves of each 16-byte chunk swapped on rows with
+    bit ``W2R_SWAP_BIT`` of i set (an involution)."""
+    v = v.reshape(H // W2R_SLICE, I, W2R_SLICE // 32, 2, 8)
+    rows = ((torch.arange(I, device=v.device) >> W2R_SWAP_BIT) & 1).bool()
+    out = v.clone()
+    out[:, rows] = v[:, rows].flip(3)
+    return out.reshape(H // W2R_SLICE, I, W2R_SLICE // 2)
+
+
+def _w2v_to_rows(w):
+    """One expert's checkpoint w2 codes ``[H, I/2]`` -> the row layout (flat u8, ``[slices][I][W2R_SLICE / 2]``)."""
+    c = torch.stack((w & 15, w >> 4), dim=2).view(H // W2R_SLICE, W2R_SLICE // 2, 2, I)
+    return _w2v_half_swap((c[:, :, 0] | (c[:, :, 1] << 4)).transpose(1, 2)).reshape(-1)
+
+
+def _w2v_from_rows(v):
+    """Inverse of ``_w2v_to_rows``: the checkpoint codes ``[H, I/2]``."""
+    v = _w2v_half_swap(v.view(H // W2R_SLICE, I, W2R_SLICE // 2))
+    c = torch.stack((v & 15, v >> 4), dim=3).permute(0, 2, 3, 1).reshape(H, I)
+    return c[:, 0::2] | (c[:, 1::2] << 4)
+
+
+def _w2_flat(w2):
+    w = w2.view(torch.uint8).view(-1)
+    n = w.numel() // _W2_BYTES
+    assert w.numel() == n * _W2_BYTES
+    return w, n
+
+
+@torch.inference_mode()
+def w2_shuffled_to_rows_(w2):
+    """Re-lays a layer's w2 codes in place, one expert at a time (transient ~50 MB): AITER's shuffled layout (as vLLM
+    serves it) -> the row layout. Shapes and dtypes stay; the scales are not touched."""
+    w, n = _w2_flat(w2)
+    for e in range(n):
+        we = w[e * _W2_BYTES:(e + 1) * _W2_BYTES]
+        we.copy_(_w2v_to_rows(_w2v_unshuffle(we)))
+
 
 
 @dataclass
@@ -61,33 +131,45 @@ class ExpertWeights:
     w1_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
+    w2_rows: bool = False  # w2 codes in the row layout (``w2_shuffled_to_rows_``); the scales are always shuffled
 
     @property
     def n_experts(self) -> int:
         return self.w1.numel() // (I * (H // 2))
 
+    def first(self, n: int) -> "ExpertWeights":
+        """Views of the first ``n`` experts (the layouts keep each expert's bytes contiguous)."""
+        return ExpertWeights(*(t.view(-1)[: t.numel() // self.n_experts * n]
+                               for t in (self.w1, self.w1_scale, self.w2, self.w2_scale)), self.w2_rows)  # fmt: skip
+
     @classmethod
-    def from_row_major(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
+    def from_row_major(cls, w1, w1_scale, w2, w2_scale, w2_rows=False) -> "ExpertWeights":
         """From the checkpoint layouts of ``reference`` (uint8 views of the packed FP4 and e8m0 tensors); once, before
         graph capture. Same bytes as AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` with
-        ``gate_up=False``."""
+        ``gate_up=False``; ``w2_rows``: w2's codes in the row layout instead."""
         from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
         n = w1.shape[0]
         assert 1 <= n <= NE_MAX and w1.shape[1:] == (I, H // 2) and w2.shape[1:] == (H, I // 2)
         u8 = torch.uint8
+        if w2_rows:
+            w2c = torch.stack([_w2v_to_rows(w2.view(u8)[e]) for e in range(n)]).view(n, H, I // 2)
+        else:
+            w2c = shuffle_weight_a16w4(w2.view(u8), 16, False).view(u8).contiguous()
         return cls(
             shuffle_weight_a16w4(w1.view(u8), 16, False).view(u8).contiguous(),
             shuffle_scale_a16w4(w1_scale.view(u8).reshape(-1, H // 32), n, False).view(u8).contiguous(),
-            shuffle_weight_a16w4(w2.view(u8), 16, False).view(u8).contiguous(),
+            w2c,
             shuffle_scale_a16w4(w2_scale.view(u8).reshape(-1, I // 32), n, False).view(u8).contiguous(),
+            w2_rows,
         )
 
     @classmethod
-    def from_shuffled(cls, w1, w1_scale, w2, w2_scale) -> "ExpertWeights":
-        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy."""
+    def from_shuffled(cls, w1, w1_scale, w2, w2_scale, w2_rows=False) -> "ExpertWeights":
+        """Tensors already in those layouts (vLLM's AITER MXFP4 MoE weights): uint8 views, no copy. ``w2_rows``: w2's
+        codes already re-laid to the row layout (``w2_shuffled_to_rows_``)."""
         u8 = torch.uint8
-        w = cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8))
+        w = cls(w1.view(u8), w1_scale.view(u8), w2.view(u8), w2_scale.view(u8), w2_rows)
         assert w.w1.numel() == w.n_experts * I * (H // 2) and w.w2.numel() == w.n_experts * H * (I // 2)
         return w
 
@@ -105,9 +187,11 @@ def _activation(x, x_scales):
     return x.view(torch.uint8), x_scales.view(torch.uint8), False
 
 
-def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0):
+def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, expert_offset=0, ring_tables=None,
+             ring_layer=0, slots=None):
     """Rows sorted by expert in blocks of ``block_m``: (ids, weights, block experts, [padded row count]); local expert
-    ``topk_ids - expert_offset``. With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
+    ``topk_ids - expert_offset``, or with ``ring_tables`` the ring placement's (``kernel.compile_sort``), written to
+    ``slots`` (int32 like ``topk_ids``). With bf16 ``x`` the launch also quantizes its rows into ``xq`` / ``xs``."""
     n = topk_ids.shape[0]
     tier = next(t for t in SORT_TIERS if n <= t)
     ms = max_blocks(tier, block_m, ne) * block_m
@@ -118,10 +202,13 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
     nv = torch.empty(1, dtype=torch.int32, device=dev)
     quant = x is not None
     flat = topk_ids.contiguous().int().view(-1)
-    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne), flat,
+    ring = ring_tables is not None
+    assert not ring or (slots is not None and slots.shape == topk_ids.shape and slots.dtype == torch.int32)
+    _run_compiled(compile_sort(block_m=block_m, max_tokens=tier, quant=quant, ne=ne, ring=ring), flat,
                   topk_weights.contiguous().float().view(-1), ids, wts, eids, nv, x.view(-1) if quant else flat,
-                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat, n, expert_offset,
-                  torch.cuda.current_stream())
+                  xq.view(-1) if quant else flat, xs.view(-1) if quant else flat,
+                  ring_tables.view(-1) if ring else flat, slots.view(-1) if ring else flat, n, expert_offset,
+                  ring_layer, torch.cuda.current_stream())
     return ids, wts, eids, nv
 
 
@@ -292,29 +379,50 @@ def ready_counters(device):
 
 
 def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_scale, eps, *, return_slots=False,
-                  out=None, expert_offset=0):
+                  out=None, expert_offset=0, ring_tables=None, ring_layer=0):
     """The 8 routed experts of each token, normalized per expert and route-weighted. ``x``: MXFP8 e4m3 ``[n, 8192]``
     with its e8m0 ``x_scales`` ``[n, 256]``, or bf16 ``[n, 8192]`` with ``x_scales`` None (quantized in the sort
     launch); ``topk_ids`` ``[n, 8]`` expert ids, local expert ``topk_ids - expert_offset`` (the first global id of this
     rank's experts, so the router's global ids serve as they are); one outside [0, ne) (padding row, expert of another
     rank) is not routed, ne = ``w.n_experts``; ``topk_weights`` FP32; ``norm_scale`` FP32 ``[ne, 8192]``. Returns bf16
     ``[n, 8192]`` (into ``out`` when given, contiguous), or with ``return_slots`` the unnormalized slots
-    ``[n, 8, 8192]`` (zero where not routed)."""
+    ``[n, 8, 8192]`` (zero where not routed). With ``ring_tables`` (int32, ``kernel`` T_* layout) the global ids run
+    on the ring placement of MoE layer ``ring_layer`` (``kernel.compile_sort``; ``w`` and ``norm_scale`` hold the
+    rank's experts, then its copy slots), and the call adds the experts it runs to the layer's ``T_COUNT`` words of
+    ``ring_tables``; above ``PREFILL_ABOVE`` tokens the rank's own experts run expert-parallel and count nothing."""
     n = x.shape[0]
     ne = w.n_experts
+    assert not (w.w2_rows and return_slots)
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
     assert n <= MAX_TOKENS or not return_slots
+    ring_sorted = ring_tables is not None and n <= PREFILL_ABOVE and _use_sorted_decode(n, ne, x.device, ring=True)
+    if not return_slots and ring_sorted:
+        # the sort launch places the routes on the ring (every pair's local slot), the sorted GEMMs run every slot
+        xq, xs, quant = _activation(x, x_scales)
+        slots = torch.empty_like(topk_ids, dtype=torch.int32)
+        moe_sort(topk_ids, topk_weights, config_for(n)[0], *((x, xq, xs) if quant else ()), ne=ne,
+                 expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer, slots=slots)
+        if out is None:
+            out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
+        assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
+        return _experts_prefill(xq, xs, w, topk_weights, slots, norm_scale, eps, out, 0)
     if not return_slots and (n > PREFILL_ABOVE or _use_sorted_decode(n, ne, x.device)):
+        if ring_tables is not None:
+            w, norm_scale = w.first(RING_BLOCK), norm_scale[:RING_BLOCK]
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
         return _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
-    cfg = config_for(n)
+    cfg = config_for(n, w.w2_rows)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
+    slots = None if ring_tables is None else torch.empty_like(topk_ids, dtype=torch.int32)
     ids, wts, eids, nv = moe_sort(topk_ids, topk_weights, bm, *((x, xq, xs) if quant else ()), ne=ne,
-                                  expert_offset=expert_offset)
+                                  expert_offset=expert_offset, ring_tables=ring_tables, ring_layer=ring_layer,
+                                  slots=slots)
+    if slots is not None:
+        topk_ids, expert_offset = slots, 0
     if return_slots:
         q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=ids.numel(), ni=ni, nbuf=nb1,
                                  nwv=nwv, hot=bool(hot & 2))
@@ -322,16 +430,19 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
                            nwv=nwv)
     rows = ids.numel()
     dev = x.device
-    q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
+    skip = w.w2_rows and n <= DISPATCH_W2R[0][0]
+    # with skip, GEMM1's live-column masks (one dword per block and 32-row K block) follow the rows' codes
+    q = torch.empty(rows * I + (rows // bm) * (I // 32) * 4 * skip, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
     split = n <= COMBINE_SPLIT_TOKENS
-    ssq = (H // tn) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
+    ssq = (H // SSQ_COLS) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
     slots = torch.empty(n * TOPK * (H + ssq), dtype=torch.bfloat16, device=dev)
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
-                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split)
+                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split,
+                          w2r=int(w.w2_rows), nbw=W2R_STAGES, skip=skip)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,
@@ -398,7 +509,7 @@ def _experts_prefill_fused(x, x_scales, w, topk_weights, topk_ids, norm_scale, e
     ssq = torch.empty((rows, H // tn), dtype=torch.float32, device=dev)
     stream = torch.cuda.current_stream()
     _run_compiled(prefill.compile_gemms_sorted(bm=bm, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, nwv=nwv, ne=ne,
-                                               afull=afull, ks=ks),
+                                               afull=afull, ks=ks, w2r=int(w.w2_rows)),
                   xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv,
                   prefill_ready_counters(dev, bm), n, rows, max_blocks(n, bm, ne), stream)
@@ -416,8 +527,9 @@ def _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, ou
 
 def _mode(x, x_scales, *args, **kwargs):
     """What a call fixes about its kernels besides the row count (``amd_kernels.warm_up``): bf16 or MXFP8 rows,
-    slots or the combined rows, the local expert count."""
-    return x.dtype == torch.bfloat16, bool(kwargs.get("return_slots", False)), args[0].n_experts
+    slots or the combined rows, the local expert count, the ring placement, the w2 layout."""
+    return (x.dtype == torch.bfloat16, bool(kwargs.get("return_slots", False)), args[0].n_experts,
+            kwargs.get("ring_tables") is not None, args[0].w2_rows)
 
 
 def _inputs(mode, n, x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, **kwargs):

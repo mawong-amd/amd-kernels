@@ -26,17 +26,17 @@ launcher and the argument types), and worker processes rebuild each recorded lau
 (``@launcher``; a module-level ``@flyc.jit`` function by its name) and compile it with CPU placeholder tensors into
 FlyDSL's disk cache. The workers take the items in size order from a queue; as soon as every item of a size is
 compiled, this process runs that size's warm-up call once more with ``flyc.compile`` making handles from CPU
-placeholders (``_HandleMaker``: FlyDSL 0.5.0 traces the launcher, finds the binary in the disk cache and returns a
-``CompiledFunction`` without launching), so the hosts hold every variant's handle before serving and no request
-traces (0.5.0 traces on every cache lookup). Sizes that could not be loaded so (a launcher whose factory is not
+placeholders (``_HandleMaker``: ``compile_only=True``, FlyDSL traces the launcher, finds the binary in the disk cache
+and returns a ``CompiledFunction`` without launching), so the hosts hold every variant's handle before serving and no
+request traces (FlyDSL traces on every cache lookup). Sizes that could not be loaded so (a launcher whose factory is not
 registered, arguments that do not pickle, a worker error) run once more in compile-only mode in this process,
 which compiles the rest. A worker sees only this process's GPU.
 
 The caller does nothing: it builds the weights, runs its dummy forwards and serves (vLLM runs each CUDA graph size
 eagerly once before it captures it). A first call inside CUDA graph capture does not warm up (its torch work would
-be captured) and compiles lazily, with a warning. Compile-only mode is process-wide (FlyDSL's ``COMPILE_ONLY``):
-while a warm-up runs, another thread's FlyDSL launches would be skipped too. Test harnesses that call an entry at a
-single size turn the automatic warm-up off (``set_auto(False)``, tests/__init__.py); the warm-up tests turn it on.
+be captured) and compiles lazily, with a warning. Compile-only mode holds for the warm-up's own calls: another
+thread's FlyDSL launches run while a warm-up does (``_compile_only``). Test harnesses that call an entry at a single
+size turn the automatic warm-up off (``set_auto(False)``, tests/__init__.py); the warm-up tests turn it on.
 """
 
 import contextlib
@@ -169,19 +169,26 @@ def _flydsl_compile_only() -> bool:
 @contextlib.contextmanager
 def _compile_only():
     from flydsl.compiler.jit_function import CompiledFunction
+    from flydsl.utils import env
 
-    prev = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1"  # FlyDSL reads it at every @flyc.jit call (flydsl.utils.env)
     # A CompiledFunction (what flyc.compile returned to an earlier real call, ``_run_compiled``'s ``exe._cf``) does
-    # not read it: in a warm-up it would launch on buffers whose producer was only compiled (M3.1-Flash TP4 SP
-    # prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16 mode loaded at 97-128 rows on
-    # a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank). Only the warm-up's own calls
-    # skip: another thread's held handles keep launching.
+    # not read the compile-only mode: in a warm-up it would launch on buffers whose producer was only compiled
+    # (M3.1-Flash TP4 SP prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16 mode loaded
+    # at 97-128 rows on a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank). Only the
+    # warm-up's own calls skip: another thread's held handles keep launching.
     launch = CompiledFunction.__call__
 
     def call(self, *args):
         return None if _in_warm_up.get() else launch(self, *args)
 
+    manager = type(env.compile)
+    option = manager.__dict__["compile_only"]
+    outside = bool(env.compile.compile_only)
+    prev = os.environ.get("COMPILE_ONLY")
+    # FlyDSL reads its compile-only mode (``env.compile.compile_only``) at every jit call, after the compile: the
+    # warm-up's own calls read True, another thread's the process's setting, even one whose compile began earlier
+    manager.compile_only = property(lambda self: True if _in_warm_up.get() else outside)
+    os.environ["COMPILE_ONLY"] = "1"  # for code that reads the variable itself (AITER's FlyDSL wrappers)
     CompiledFunction.__call__ = call
     try:
         yield
@@ -191,6 +198,7 @@ def _compile_only():
             os.environ.pop("COMPILE_ONLY", None)
         else:
             os.environ["COMPILE_ONLY"] = prev
+        manager.compile_only = option
 
 
 def _warm(spec: Entry, key, args, kwargs) -> None:
@@ -252,8 +260,9 @@ def _build(s):
 
 
 class _Recorder:
-    """``flyc.compile`` during the recording pass: notes each (launcher, argument types) compile and compiles
-    nothing (returns None, as in compile-only mode, so a caller keeps no handle)."""
+    """``flyc.compile`` during the recording pass: notes each (launcher, argument types) compile of the warm-up and
+    compiles nothing (returns None, as in compile-only mode, so a caller keeps no handle). Another thread's compile
+    goes to FlyDSL."""
 
     def __init__(self, real, calls, hints=None):
         self.real, self.calls, self.hints = real, calls, hints
@@ -261,9 +270,9 @@ class _Recorder:
     def __getitem__(self, hints):
         return _Recorder(self.real, self.calls, hints)
 
-    def __call__(self, func, *args):
-        if not args:  # flyc.compile[hints](launch): the hinted function itself
-            return (self.real[self.hints] if self.hints else self.real)(func)
+    def __call__(self, func, *args, **kwargs):
+        if not args or not _in_warm_up.get():  # flyc.compile[hints](launch), or another thread's compile
+            return (self.real[self.hints] if self.hints else self.real)(func, *args, **kwargs)
         rebuild = getattr(func, "_akr_rebuild", None) or _module_level(func)
         fn = getattr(func, "func", func)  # a JitFunction's Python function
         name = f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(func).__name__)}"
@@ -282,9 +291,10 @@ def _placeholder(a):
 
 
 class _HandleMaker:
-    """``flyc.compile`` during the load pass: the real compile on CPU placeholders outside compile-only mode, so
-    FlyDSL traces, takes the binary from the disk cache and returns a ``CompiledFunction`` that has not launched;
-    the host keeps it as it keeps any first-call handle."""
+    """``flyc.compile`` during the load pass: the real compile on CPU placeholders with ``compile_only=True``, so
+    FlyDSL traces, takes the binary from the disk cache and returns a ``CompiledFunction`` that has not launched (a
+    raw device address is no placeholder: without the keyword it would launch); the host keeps it as it keeps any
+    first-call handle. Another thread's compile goes to FlyDSL."""
 
     def __init__(self, real, hints=None):
         self.real, self.hints = real, hints
@@ -292,16 +302,11 @@ class _HandleMaker:
     def __getitem__(self, hints):
         return _HandleMaker(self.real, hints)
 
-    def __call__(self, func, *args):
+    def __call__(self, func, *args, **kwargs):
         real = self.real[self.hints] if self.hints else self.real
-        if not args:
-            return real(func)
-        prev = os.environ.get("COMPILE_ONLY")
-        os.environ["COMPILE_ONLY"] = "0"  # read at every call (flydsl.utils.env)
-        try:
-            return real(func, *[_placeholder(a) for a in args])
-        finally:
-            os.environ["COMPILE_ONLY"] = prev if prev is not None else "1"
+        if not args or not _in_warm_up.get():
+            return real(func, *args, **kwargs)
+        return real(func, *[_placeholder(a) for a in args], **{**kwargs, "compile_only": True})
 
 
 def _module_level(func):

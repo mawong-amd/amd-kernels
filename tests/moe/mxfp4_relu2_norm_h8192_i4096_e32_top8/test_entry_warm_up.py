@@ -39,6 +39,18 @@ def scenario():
             bad.append(n)
         if not torch.equal(out, mxfp4_experts(x, None, w, tw, ids, ns, wl.EPS)):
             mismatch.append(n)
+    # w2 in the row layout is a mode of its own: its first call warms its tiers (the skip up to 256 tokens)
+    wr = ExpertWeights.from_row_major(*wl.make_experts(seed=1), w2_rows=True)
+    for n in (37, 300, 2048):
+        x = torch.randn((n, 8192), device="cuda").bfloat16()
+        ids, tw = wl.make_routes(n, seed=n + 50)
+        out = torch.empty_like(x)
+        before = len(late)
+        mxfp4_experts(x, None, wr, tw, ids, ns, wl.EPS, out=out)
+        if len(late) > before:
+            bad.append(10000 + n)
+        if not torch.equal(out, mxfp4_experts(x, None, wr, tw, ids, ns, wl.EPS)):
+            mismatch.append(10000 + n)
     # return_slots=True warms up only decode tiers (<= MAX_TOKENS) and never hits the prefill assert
     for n in (37, 448):
         x = torch.randn((n, 8192), device="cuda").bfloat16()
@@ -61,7 +73,7 @@ def test_first_call_with_out_warms_up(tmp_path):
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["late"] == [] and result["mismatch"] == [] and result["reported"] == 0, result
-    assert result["warmed"] == 2, result
+    assert result["warmed"] == 3, result  # bf16 rows, return_slots, w2 in the row layout
 
 
 if __name__ == "__main__":

@@ -196,7 +196,8 @@ def compile_route_place(*, block_m, ne=E):
 
 @functools.cache
 @launcher
-def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nwv=8, ne=E, afull=True, ks=1, wpe=0):
+def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nwv=8, ne=E, afull=True, ks=1, wpe=0,
+                         w2r=0):
     """GEMM1 and GEMM2 into the sorted rows in one launch: workgroups [0, N1) are GEMM1 tiles, the rest GEMM2 tiles,
     which wait at their block's ready counter (``kernel.compile_experts``'s protocol) so that they fill the CUs GEMM1's
     last tiles leave."""
@@ -204,12 +205,12 @@ def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nw
     g1, tn1, lds1 = _gemm1_tile(kw=1, pf=pf1, bm=bm, ni=ni, nbuf=nb1, signal=True, nwv=nwv, ne=ne, hot=True, ks=ks,
                                 afull=afull)
     g2, lds2 = _gemm2_tile(tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=I // tn1, combine=False, hot=True, nwv=nwv, ne=ne,
-                           sorted_out=True)
+                           sorted_out=True, w2r=w2r)
     lds = max(lds1, lds2)
     c1, c2 = I // tn1, H // tn2
     name = (f"moe_gemms_a8w4_relu2_sorted_ssq_h8192_i4096_bm{bm}_g1_tn{tn1}_pf{pf1}_r{nb1}"
             + (f"_ks{ks}" if ks != 1 else "") + ("_afull" if afull else "") + f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
-            + (f"_w{nwv}" if nwv != 4 else "") + (f"_wpe{wpe}" if wpe else ""))
+            + (f"_w{nwv}" if nwv != 4 else "") + (f"_wpe{wpe}" if wpe else "") + (f"_w2r{w2r}" if w2r else ""))
 
     @fx.struct
     class Shared:

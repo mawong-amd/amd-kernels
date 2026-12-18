@@ -161,3 +161,54 @@ def unpack_rows(q: torch.Tensor, s: torch.Tensor, rows: int, k: int = I) -> tupl
     c = q.view(rows // 16, steps, 2, 4, 16, 16).permute(0, 4, 1, 2, 3, 5).reshape(rows, k)
     e = s.view(rows // 16, steps, 16, 4).permute(0, 2, 1, 3).reshape(rows, k // 32)
     return c, e
+
+
+def ring_plan(loads: list[int], copied: list[int]) -> list[int]:
+    """The ring placement's flows: ``moved[b]`` of block b's ``loads[b]`` picked experts (``copied[b]`` of them with a
+    copy on rank b + 1) run on rank b + 1, the smallest flow whose busiest rank reaches the smallest T within 8 of the
+    uncapped min-max bound; none: nothing moves."""
+    nb = len(loads)
+    tm = -(-sum(loads) // nb)
+    for end in range(nb):
+        arc = 0
+        for n in range(1, nb):
+            arc += loads[(end - n + 1) % nb]
+            tm = max(tm, -(-arc // (n + 1)))
+    for t in range(tm, tm + 8):
+        moved = []
+        for end in range(nb):
+            arc, c = 0, 0
+            for n in range(1, nb + 1):
+                arc += loads[(end - n + 1) % nb]
+                c = max(c, arc - n * t)
+            moved.append(c)
+        if all(m <= c for m, c in zip(moved, copied)):
+            return moved
+    return [0] * nb
+
+
+def ring_slots(topk_ids: torch.Tensor, masks: list[int], copy_slots: list[int], rank: int,
+               block: int = E, ranks: int = 8) -> torch.Tensor:  # fmt: skip
+    """Local slot of every pair (global ids ``topk_ids``) on ``rank`` under the ring placement: ``masks[b]``: block
+    b's experts with a copy on rank b + 1; ``copy_slots[i]``: the copy slot of block ``rank - 1``'s expert i. Of a
+    block's picked experts with a copy, the ``ring_plan`` count, highest-indexed first, run on the next rank; own
+    expert i -> slot i, a copy -> ``block + copy_slots[i]``, elsewhere -1."""
+    ids = topk_ids.flatten().tolist()
+    picked = sorted({e for e in ids if e >= 0})
+    by_block = [[e % block for e in picked if e // block == b] for b in range(ranks)]
+    hot = [[i for i in p if masks[b] >> i & 1] for b, p in enumerate(by_block)]
+    moved = ring_plan([len(p) for p in by_block], [len(h) for h in hot])
+    movers = {b * block + i for b in range(ranks) for i in sorted(hot[b], reverse=True)[: moved[b]]}
+    prev = (rank - 1) % ranks
+
+    def slot(e):
+        if e < 0:
+            return -1
+        b, i = divmod(e, block)
+        if b == rank:
+            return -1 if e in movers else i
+        if b == prev and e in movers:
+            return block + copy_slots[i]
+        return -1
+
+    return torch.tensor([slot(e) for e in ids], dtype=torch.int32).view(topk_ids.shape)

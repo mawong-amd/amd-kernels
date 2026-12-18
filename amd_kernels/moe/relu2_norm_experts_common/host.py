@@ -73,22 +73,31 @@ def _key(w13, top_k: int):
     return (2 * w13.shape[-1], w13.shape[-2], top_k)
 
 
-def relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k: int, *, shuffled: bool = False):
+def relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k: int, *, shuffled: bool = False,
+                              w2_rows: bool = False):  # fmt: skip
     """One layer's local experts in the kernel layouts; once, before graph capture. From the row-major checkpoint
     layouts (w1 [experts, I, H / 2], w2 [experts, H, I / 2] packed FP4 with e8m0 scales), or with ``shuffled`` the
     tensors as they are (no copy): AITER's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` bytes with
-    ``gate_up=False``."""
+    ``gate_up=False``. ``w2_rows``: w2's codes in the row layout whose decode GEMM2 skips the rows ReLU² zeroes (with
+    ``shuffled``, already re-laid by ``prepare_relu2_norm_expert_weights``)."""
     pkg = _ROUTES.package(_key(w13, top_k))
     make = pkg.ExpertWeights.from_shuffled if shuffled else pkg.ExpertWeights.from_row_major
-    return make(w13, w13_scale, w2, w2_scale)
+    return make(w13, w13_scale, w2, w2_scale, w2_rows)
 
 
 def prepare_relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k: int, *, shuffled: bool = False,
-                                      tokens: int = 1):  # fmt: skip
-    """``relu2_norm_expert_weights``, or the reason no package serves these experts for up to ``tokens`` rows."""
+                                      tokens: int = 1, w2_rows: bool = False):  # fmt: skip
+    """``relu2_norm_expert_weights``, or the reason no package serves these experts for up to ``tokens`` rows.
+    ``shuffled`` and ``w2_rows``: re-lay ``w2`` into the row layout in place (no second copy; the tensor then serves
+    this op only)."""
     hidden, inter, top_k = _key(w13, top_k)
-    return prepare(_static(hidden, inter, top_k, w13.shape[0], tokens),
-                   lambda: relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k, shuffled=shuffled))
+
+    def make():
+        if shuffled and w2_rows:
+            _ROUTES.package((hidden, inter, top_k)).w2_shuffled_to_rows_(w2)
+        return relu2_norm_expert_weights(w13, w13_scale, w2, w2_scale, top_k, shuffled=shuffled, w2_rows=w2_rows)
+
+    return prepare(_static(hidden, inter, top_k, w13.shape[0], tokens), make)
 
 
 def relu2_norm_experts_blocker(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, *, out=None,
@@ -116,6 +125,7 @@ def relu2_norm_experts_blocker(x, x_scales, w, topk_weights, topk_ids, norm_scal
         x_reason,
         None if not (kwargs.get("return_slots", False) and n > host.MAX_TOKENS)
         else f"{_OP}: return_slots requires rows <= {host.MAX_TOKENS}",
+        None if not (kwargs.get("return_slots", False) and w.w2_rows) else f"{_OP}: return_slots reads w2 shuffled",
         None if tuple(topk_ids.shape) == (n, key[2]) else f"{_OP}: topk_ids must be [rows, {key[2]}]",
         None if tuple(topk_weights.shape) == (n, key[2]) and topk_weights.dtype == torch.float32
         else f"{_OP}: topk_weights must be fp32 [rows, {key[2]}]",

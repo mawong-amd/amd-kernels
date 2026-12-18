@@ -4,6 +4,6 @@
 deterministic slot combine with each expert's output RMSNorm and the route weights; and the GEMM1 and GEMM2 of a
 tensor-parallel rank's slice of every expert (``relu2_gemm1_mxfp8``, ``relu2_gemm2_mxfp8``)."""
 
-from .host import ExpertWeights, mxfp4_experts, relu2_gemm1_mxfp8, relu2_gemm2_mxfp8
+from .host import ExpertWeights, mxfp4_experts, relu2_gemm1_mxfp8, relu2_gemm2_mxfp8, w2_shuffled_to_rows_
 
-__all__ = ["ExpertWeights", "mxfp4_experts", "relu2_gemm1_mxfp8", "relu2_gemm2_mxfp8"]
+__all__ = ["ExpertWeights", "mxfp4_experts", "relu2_gemm1_mxfp8", "relu2_gemm2_mxfp8", "w2_shuffled_to_rows_"]
