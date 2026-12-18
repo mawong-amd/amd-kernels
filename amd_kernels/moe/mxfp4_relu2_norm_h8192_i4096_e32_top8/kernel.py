@@ -871,7 +871,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                     b, w = divmod(t * 128, gather)
                     return w if b == 0 else rows * (b * gather) + w
 
-                def issue(t):
+                def issue(t, with_w=True):  # w2r is off with gather (asserted): with_w changes nothing
                     for j in range_constexpr(2 * mr // nwv):
                         _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], koff(t))
                     if const_expr(t == 0):
