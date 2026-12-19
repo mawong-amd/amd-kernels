@@ -211,14 +211,21 @@ def _atomic_agent(op, addr, value):
                                      syncscope="agent", alignment=4).result)
 
 
-def _poll(addr):
-    """Thread 0's first read of the counter at ``addr`` (device scope; the other lanes' out-of-range offset drops
-    theirs), issued before the tile's loads so its latency overlaps them: ``_await`` consumes it."""
+def _lane0_add(addr, value):
+    """Thread 0's atomic add of ``value`` on the word at ``addr``, returning the old value (SC1; the other lanes'
+    out-of-range offset drops theirs, so the atomic optimizer leaves it alone and nothing waits for the old value until
+    it is used)."""
     rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=8)
     off = (fx.thread_idx.x == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
     return fx.Int32(llvm.call_intrinsic(T.i32, "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
-                                        [_raw(fx.Int32(0)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
+                                        [_raw(fx.Int32(value)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)),
                                          _raw(fx.Int32(SC1))], [], []))
+
+
+def _poll(addr):
+    """Thread 0's first read of the counter at ``addr``, issued before the tile's loads so its latency overlaps them
+    (on the hot tiers it is retired at once): ``_await`` consumes it."""
+    return _lane0_add(addr, 0)
 
 
 @flyc.jit
@@ -1006,6 +1013,11 @@ def _uniform(v):
     return fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
 
 
+def _readlane(v, i):
+    """Lane ``i``'s ``v`` (``i`` the same in every lane), in SGPRs."""
+    return fx.Int32(fx.rocdl.readlane(T.i32, _raw(fx.Int32(v)), _raw(fx.Int32(i))))
+
+
 def _xcc_id():
     """The XCD (die) this wave runs on, the same in every lane."""
     return fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID, 0, 4)", "=s",
@@ -1252,8 +1264,9 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         def pop():
             """Thread 0: the next work item. Items [0, nw) come from the queue of this XCD (``8 k + xcd``), so the first
             wave of pops does not contend on one word; the later ones from one global queue, or with ``xcdq`` from the
-            XCD's queue too. A workgroup that has started never waits for an item no running workgroup can take: every
-            queue lists its GEMM1 items before its GEMM2 items, and GEMM1 never waits."""
+            XCD's queue too (on that tier the loop takes its next item with ``_lane0_add``). A workgroup that has
+            started never waits for an item no running workgroup can take: every queue lists its GEMM1 items before its
+            GEMM2 items, and GEMM1 never waits."""
             it = xcd + XCDS * _atomic_agent(llvm.AtomicBinOp.add, qh, 1)
             if const_expr(not xcdq):
                 if it >= nw:
@@ -1302,18 +1315,36 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
         tg2 = fx.Int64(0)
         while item < total:
             nxt = fx.Int32(0)
-            if tx == 0:
+            if const_expr(xcdq):
+                nxt = xcd + XCDS * _lane0_add(qh, 1)  # thread 0's value; used at the item's end
+            elif tx == 0:
                 nxt = pop()
             is1 = item < n1
-            jj = is1.select(item, item - n1)
-            per = is1.select(fx.Int32(c1), fx.Int32(c2))
-            mb = jj // per
-            nbt = jj - mb * per
-            e = fx.Int32(0)
-            for sh in range_constexpr(5, -1, -1):
-                cand = e + (1 << sh)
-                e = ((cand <= epr) & (plan_word(64 + cand - 1) <= mb)).select(cand, e)
-            fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
+            if const_expr(xcdq):
+                # the expert = the number of experts whose blocks end at or before the block (a ballot over the
+                # lanes' block ends)
+                mb = is1.select(item // c1, (item - n1) // c2)
+                nbt = is1.select(item % c1, (item - n1) % c2)
+                endv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, 256 + lane * 4), alignment=4))
+                cntv = fx.Int32(llvm.load(T.i32, _lds_ptr(plan, lane * 4), alignment=4))
+                below = fx.Int64(fx.rocdl.ballot(T.i64, (lane < epr) & (endv <= mb)))
+                e = fx.Int32(fx.Int64(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [_raw(below)], [], [])))
+
+                fb = (e == 0).select(fx.Int32(0), _readlane(endv, (e > 0).select(e - 1, fx.Int32(0))))
+                eend = _readlane(endv, e)
+                ecnt = _readlane(cntv, e)
+            else:
+                jj = is1.select(item, item - n1)
+                per = is1.select(fx.Int32(c1), fx.Int32(c2))
+                mb = jj // per
+                nbt = jj - mb * per
+                e = fx.Int32(0)
+                for sh in range_constexpr(5, -1, -1):
+                    cand = e + (1 << sh)
+                    e = ((cand <= epr) & (plan_word(64 + cand - 1) <= mb)).select(cand, e)
+                fb = (e == 0).select(fx.Int32(0), plan_word(64 + (e > 0).select(e - 1, fx.Int32(0))))
+                eend = plan_word(64 + e)
+                ecnt = plan_word(e)
             if const_expr(xcdq):
                 # expert e's GEMM2 tiles rotated by e: every XCD sees every column offset, and each (expert, tile)
                 # stays on one XCD
@@ -1321,15 +1352,21 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
             # block b of an expert with nbe blocks takes records b, b + nbe, ...: records arrive clustered by source
             # rank, so a contiguous split sends a hot expert's GEMM2 returns over one or two links at a time
             j0 = mb - fb
-            js = plan_word(64 + e) - fb
-            cnt = plan_word(e)
-            multi = (plan_word(64 + e) - fb) > 1
+            js = eend - fb
+            cnt = ecnt
+            multi = (eend - fb) > 1
             if const_expr(TRACE):
                 t_a = _rt()
             if is1:
                 g1(base, mb, nbt, e, j0, js, cnt, multi, rx, rxs, meta, W13, WS13, Q, S, rows, ready)
             else:
                 g2(base, mb, nbt, e, j0, js, cnt, multi, meta, Q, S, W2, WS2, pools, rows, ready, done, nblk, ctls, me)
+            if const_expr(xcdq):
+                # every wave read this item's word before the tile's first workgroup barrier (each tile body has
+                # one): the next one may overwrite it now
+                if tx == 0:
+                    llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
             if const_expr(TRACE):
                 t_b = _rt()
@@ -1337,10 +1374,11 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                     tg1 = tg1 + (t_b - t_a)
                 else:
                     tg2 = tg2 + (t_b - t_a)
-            if tx == 0:
-                llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
-            fx.rocdl.s_waitcnt(lgkmcnt=0)
-            fx.gpu.barrier()
+            if const_expr(not xcdq):
+                if tx == 0:
+                    llvm.StoreOp(_raw(nxt), _lds_ptr(plan, 512), alignment=4)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
             item = plan_word(128)
 
         _trace(loc, bid, 4)
