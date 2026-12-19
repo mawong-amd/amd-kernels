@@ -597,6 +597,7 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
     row_b = tn * 2 + 16  # bytes per row of the bf16 output tile: the pad rotates the 16 rows of a store over the banks
     lds = max(nbuf * pitch + (sc_bytes if nbuf else 0), bm * row_b, 16)
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
+    g2pre = apipe and nwv == 8  # step k + 1's activation-scale words read during step k, used a step later
     assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
     if w2r and nbuf:
         nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
@@ -716,9 +717,14 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                       for mi in range_constexpr(mr)]
                 return aa, sa
 
+            def lds_sa_raw(k):
+                return [fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + ((mi * KT2 + k) * 16 + l16) * 4),
+                                           alignment=4)) for mi in range_constexpr(mr)]
+
             def lds_sa(k):
-                return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + ((mi * KT2 + k) * 16 + l16) * 4),
-                                            alignment=4)) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
+                return [(w >> (q16 * 8)) & 255 for w in lds_sa_raw(k)]
+
+            sraw = [None]
 
             acc = [[None] * ni for _ in range(mr)]
 
@@ -775,6 +781,8 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                 nxt = lds_frag(0, 0)
                 if const_expr(w2r):
                     wnext[0] = lds_w(0)
+                if const_expr(g2pre):
+                    sraw[0] = lds_sa_raw(0)
                 issue(nbuf - 1)
             elif const_expr(w2r):
                 fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 1))
@@ -809,7 +817,11 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                     bb, sb = wring.pop(0)
                 aa, sa = aring.pop(0)
                 if const_expr(nbuf):
-                    sa = lds_sa(k)
+                    if const_expr(g2pre):
+                        sh = _pin(q16 * 8)  # the byte extraction stays in its step
+                        sa = [(fx.Int32(sraw[0][mi]) >> sh) & 255 for mi in range_constexpr(mr)]
+                    else:
+                        sa = lds_sa(k)
                 if const_expr(apipe):
                     for mi in range_constexpr(mr):
                         cur = nxt
@@ -817,6 +829,10 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                         # k + 1's first, once its stage is in LDS
                         if const_expr(mi + 1 < mr):
                             nxt = lds_frag(k, mi + 1)
+                            if const_expr(g2pre and mi + 1 == mr // 2 and k + 1 < KT2):
+                                # mid-step, away from the post-barrier LDS burst (the scale tile is in LDS for the
+                                # whole tile)
+                                sraw[0] = lds_sa_raw(k + 1)
                         elif const_expr(k + 1 < KT2):
                             fx.rocdl.wait_asyncmark(min(nbuf - 2, KT2 - 2 - k))
                             fx.rocdl.s_waitcnt(lgkmcnt=0)
