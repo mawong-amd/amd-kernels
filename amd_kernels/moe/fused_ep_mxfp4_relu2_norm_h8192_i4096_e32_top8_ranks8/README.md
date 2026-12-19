@@ -45,7 +45,7 @@ every gathered token, RCCL reduce-scatter.
 route rows (T 1024: 134 MB per rank) over xGMI binds.
 
 `w2_rows` (w2 in the row layout; the same weights in both layouts, two A B B A rounds in one process, two runs, uniform
-and zipf): +0.4..+1.1% a call at T 1024, +0.6..+1.3% at 384, +1.8..+2.8% at 138, +2.6..+2.8% at 36 with `rows_hint` 180
+and zipf): -0.2..+1.0% a call at T 1024, +0.3..+1.1% at 384, +0.2..+2.1% at 138, +1.9..+2.5% at 36 with `rows_hint` 180
 (the bm-32 / 512-workgroup tier).
 
 ## Tests
