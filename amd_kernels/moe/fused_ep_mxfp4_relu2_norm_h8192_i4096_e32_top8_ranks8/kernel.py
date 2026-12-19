@@ -734,6 +734,12 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, fp8_ret=False
                                 _sel(pools, src) + ssq_off + (route * NPART + fx.Int64(nb)) * 4))
             counter = ready + fx.Int64(mb) * READY_STRIDE
             got = _poll(counter)
+            if const_expr(hot):
+                # tile() compiles run() twice (the weights' cache policy) and the copies share their epilogue from
+                # pass 0's `if ok` on, so the structurized CFG has a path from here into it that skips both copies'
+                # wait before the first remote store: the loads issued so far (route records, poll) retire here, or
+                # the compiler's wait for one of them lands between the remote stores
+                fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(w2r):
                 # the first weight stages and scales are in flight before the wait; with the activation ring their
                 # marks are the activation stages' (stage t's group then also holds later weight stages: a
